@@ -32,6 +32,7 @@ use Nitsan\NsComments\Domain\Repository\CommentRepository;
 use Psr\Http\Message\ResponseInterface;
 use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Core\Environment;
+use TYPO3\CMS\Core\Crypto\HashService;
 use TYPO3\CMS\Core\Site\Entity\Site;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 use TYPO3\CMS\Core\Utility\ExtensionManagementUtility;
@@ -48,9 +49,12 @@ use TYPO3\CMS\Core\Utility\VersionNumberUtility;
  */
 class CommentController extends ActionController
 {
+    private const CAPTCHA_MODE_HMAC_SECRET = 'nsCommentsCaptchaMode';
+
     public function __construct(
-        protected CommentRepository  $commentRepository,
+        protected CommentRepository $commentRepository,
         protected PersistenceManager $persistenceManager,
+        protected HashService $hashService,
     ) {}
 
     /**
@@ -60,24 +64,18 @@ class CommentController extends ActionController
      */
     public function initializeAction(): void
     {
-        // Storage page configuration
+        // Storage page: use TypoScript/plugin persistence, else current page (same as previous
+        // form Storagepid = page id). Never take storage PID from the request.
         $extbaseFrameworkConfiguration = $this->configurationManager->getConfiguration(ConfigurationManagerInterface::CONFIGURATION_TYPE_FRAMEWORK);
-        $_REQUEST['tx_nscomments_comment']['comments-storage-pid'] ??= '';
-        if ($_REQUEST['tx_nscomments_comment']['comments-storage-pid']) {
-            $currentPid['persistence']['storagePid'] = $this->request->getParsedBody()['id'];
-            $this->configurationManager->setConfiguration(array_merge($extbaseFrameworkConfiguration, $currentPid));
-        } else {
-            if (empty($extbaseFrameworkConfiguration['persistence']['storagePid'])) {
-                if ($_REQUEST['tx_nscomments_comment']) {
-                    $_REQUEST['tx_nscomments_comment']['Storagepid'] ??= '';
-                    $currentPid['persistence']['storagePid'] = $_REQUEST['tx_nscomments_comment']['Storagepid'];
-                } else {
-                    $currentPid['persistence']['storagePid'] = $this->request->getParsedBody()['id'];
-                }
-                $this->configurationManager->setConfiguration(array_merge($extbaseFrameworkConfiguration, $currentPid));
+        if (empty($extbaseFrameworkConfiguration['persistence']['storagePid'])) {
+            $storagePid = $this->getCurrentPageId();
+            if ($storagePid > 0) {
+                $extbaseFrameworkConfiguration['persistence']['storagePid'] = (string)$storagePid;
+                $this->configurationManager->setConfiguration($extbaseFrameworkConfiguration);
             }
         }
     }
+
 
     /**
      * action list
@@ -107,20 +105,15 @@ class CommentController extends ActionController
             $setting = array_merge($setting, $this->getGlobalDateTimeFormats());
         }
 
-        $versionNumber =  VersionNumberUtility::convertVersionStringToArray(VersionNumberUtility::getCurrentTypo3Version());
-        if ($versionNumber['version_main'] <= 12) {
-            // @extensionScannerIgnoreLine
-            $pid = $pageUid = $GLOBALS['TSFE']->id;
-        } else {
-            $pid = $GLOBALS['TYPO3_REQUEST']->getAttribute('frontend.page.information')->getId();
-        }
+        $pid = $this->getCurrentPageId();
 
         if ($pid) {
             $comments = $this->commentRepository->getCommentsByPage($pid)->toArray();
             $paths = $this->captchaVerificationPath();
 
-            $captcha_path = $paths['captcha'] . '?' . rand();
+            $captcha_path = $paths['captcha'] . '?' . random_int(0, mt_getrandmax());
             $image ??= '';
+            $captchaMode = $this->resolveCaptchaModeFromSettings($setting);
             $this->view->assignMultiple([
                 'captcha_path' => $captcha_path,
                 'verification' => $paths['verification'],
@@ -128,6 +121,11 @@ class CommentController extends ActionController
                 'Image' => $image,
                 'pid' => $pid,
                 'settings' => $setting,
+                'captchaMode' => $captchaMode,
+                'captchaModeHmac' => $this->hashService->hmac(
+                    $this->buildCaptchaModePayload($pid, $captchaMode),
+                    self::CAPTCHA_MODE_HMAC_SECRET
+                ),
             ]);
         } else {
             $error = LocalizationUtility::translate('tx_nscomments_domain_model_comment.errorMessage', 'NsComments');
@@ -145,28 +143,41 @@ class CommentController extends ActionController
      */
     public function createAction(?Comment $newComment = null): ResponseInterface
     {
+
         // If no form data was submitted (e.g. direct GET access by bots/crawlers), redirect
         if ($newComment === null) {
             return $this->redirect('list');
         }
 
-        $versionNumber =  VersionNumberUtility::convertVersionStringToArray(VersionNumberUtility::getCurrentTypo3Version());
-        if ($versionNumber['version_main'] <= 12) {
-            // @extensionScannerIgnoreLine
-            $pageUid = $GLOBALS['TSFE']->id;
-        } else {
-            $pageUid = $GLOBALS['TYPO3_REQUEST']->getAttribute('frontend.page.information')->getId();
+        if ($this->isCaptchaEnabled() && !$this->isSubmittedCaptchaValid()) {
+            return $this->jsonResponse(json_encode(['status' => 'error', 'message' => 'captcha']));
         }
 
+        $pageUid = $this->getCurrentPageId();
+
         $request = $this->request->getArguments();
+        // Ignore request-controlled internals (mass-assignment hardening). Trusted form fields
+        // still map username/usermail/description/terms; everything sensitive is reset here.
         $newComment->setCrdate(time());
+        $newComment->setPageuid($pageUid);
+        $newComment->setHidden(0);
+        $newComment->setAccesstoken('');
+        $newComment->setFeuserid(0);
+        $newComment->setUserimage('');
+        $newComment->setParamlink('');
+        $newComment->setCaptcha('');
         $languageId = GeneralUtility::makeInstance(Context::class)->getPropertyFromAspect('language', 'id');
         $newComment->set_languageUid($languageId);
-        $parentId = $request['parentId'];
-        if ($request['parentId'] > 0) {
-            $childComment = $this->commentRepository->findByUid($parentId);
-            $childComment->addChildcomment($newComment);
-            $this->commentRepository->update($childComment);
+
+        $parentId = (int)($request['parentId'] ?? 0);
+        if ($parentId > 0) {
+            $parentComment = $this->commentRepository->findByUid($parentId);
+            if ($parentComment instanceof Comment && $parentComment->getPageuid() === $pageUid) {
+                $parentComment->addChildcomment($newComment);
+                $this->commentRepository->update($parentComment);
+            } else {
+                $parentId = 0;
+            }
         }
 
         // Add comment to repository
@@ -182,6 +193,102 @@ class CommentController extends ActionController
         $json[$newComment->getUid()] = ['parentId' => $parentId, 'comment' => 'comment'];
         return $this->jsonResponse(json_encode($json));
 
+    }
+
+    /**
+     * Captcha is shown when settings.captcha == 0 (FlexForm), or for relatedComments when
+     * mainConfiguration.disableCaptcha is not enabled.
+     *
+     * typeNum=991 create often has no FlexForm settings. Captcha on/off is carried by an
+     * HMAC-signed captchaMode from the list form — never by "is captcha_code present?".
+     * Unknown / invalid → fail closed (captcha required).
+     */
+    private function isCaptchaEnabled(): bool
+    {
+        if (!empty($this->settings['relatedComments'])) {
+            return (int)($this->settings['mainConfiguration']['disableCaptcha'] ?? 0) === 0;
+        }
+        if (array_key_exists('captcha', $this->settings)
+            && $this->settings['captcha'] !== ''
+            && $this->settings['captcha'] !== null
+        ) {
+            return (int)$this->settings['captcha'] === 0;
+        }
+
+        $arguments = $this->request->getArguments();
+        $captchaMode = (string)($arguments['captchaMode'] ?? '');
+        $captchaModeHmac = (string)($arguments['captchaModeHmac'] ?? '');
+        if (($captchaMode === '0' || $captchaMode === '1') && $captchaModeHmac !== '') {
+            $payload = $this->buildCaptchaModePayload($this->getCurrentPageId(), $captchaMode);
+            if ($this->hashService->validateHmac($payload, self::CAPTCHA_MODE_HMAC_SECRET, $captchaModeHmac)) {
+                return $captchaMode === '0';
+            }
+        }
+
+        // Fail closed: require captcha when mode is unknown or HMAC is invalid.
+        return true;
+    }
+
+    /**
+     * Effective captcha mode for the rendered form: '0' = captcha on, '1' = captcha off.
+     *
+     * @param array<string, mixed> $setting
+     */
+    private function resolveCaptchaModeFromSettings(array $setting): string
+    {
+        if (!empty($setting['relatedComments'])) {
+            return (int)($setting['mainConfiguration']['disableCaptcha'] ?? 0) === 0 ? '0' : '1';
+        }
+        return (string)(int)($setting['captcha'] ?? 1);
+    }
+
+    private function buildCaptchaModePayload(int $pageUid, string $captchaMode): string
+    {
+        return $pageUid . '|' . $captchaMode;
+    }
+
+    /**
+     * Validate against the captcha session written by Resources/Public/PHP/captcha.php.
+     */
+    private function isSubmittedCaptchaValid(): bool
+    {
+        $submitted = trim((string)($this->request->getArguments()['captcha_code'] ?? ''));
+        if ($submitted === '') {
+            return false;
+        }
+
+        $previousName = session_name();
+        $hadSession = session_status() === PHP_SESSION_ACTIVE;
+        if ($hadSession) {
+            session_write_close();
+        }
+
+        session_name('ns_comments_captcha');
+        session_start();
+        $expected = (string)($_SESSION['ns_comments_captcha_code'] ?? '');
+        $valid = $expected !== '' && hash_equals($expected, $submitted);
+        if ($valid) {
+            unset($_SESSION['ns_comments_captcha_code']);
+        }
+        session_write_close();
+
+        if ($hadSession) {
+            session_name($previousName);
+            session_start();
+        }
+
+        return $valid;
+    }
+
+    private function getCurrentPageId(): int
+    {
+        $versionNumber = VersionNumberUtility::convertVersionStringToArray(VersionNumberUtility::getCurrentTypo3Version());
+        if ($versionNumber['version_main'] <= 12) {
+            // @extensionScannerIgnoreLine
+            return (int)($GLOBALS['TSFE']->id ?? 0);
+        }
+        $pageInformation = $GLOBALS['TYPO3_REQUEST']->getAttribute('frontend.page.information');
+        return $pageInformation ? (int)$pageInformation->getId() : 0;
     }
 
     /**
@@ -277,7 +384,8 @@ class CommentController extends ActionController
         $paths = [];
         if (Environment::isComposerMode()) {
             $assetPath = $this->getPath('PHP/', 'ns_comments');
-            $basePath = GeneralUtility::getIndpEnv('TYPO3_SITE_URL');
+            $normalizedParams = $this->request->getAttribute('normalizedParams');
+            $basePath = $normalizedParams->getSiteUrl();
             $paths['captcha'] = $basePath . $assetPath . 'captcha.php';
             $paths['verification'] = $basePath . $assetPath . 'verify.php';
         } else {
